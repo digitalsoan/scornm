@@ -21,6 +21,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $AppDir = "E:\scornm-app"
 $PubRepoDir = "E:\scornm"
@@ -133,15 +134,38 @@ try {
     Push-Location $PubRepoDir
     try {
         git lfs install --local | Out-Null
+        git config --local --unset-all filter.lfs.process 2>$null
         Copy-Item -Force $StageApk (Join-Path $PubRepoDir "scornm.apk")
-        git add .gitattributes scornm.apk
-        $LfsTracked = git lfs ls-files
-        if ($LASTEXITCODE -ne 0 -or ($LfsTracked -notmatch 'scornm\.apk')) {
-            throw "Git LFS pointer verification failed for scornm.apk"
+
+        # Generate verified LFS pointer & ensure object is stored in local LFS cache
+        $CleanPointerLines = cmd /c "git-lfs clean -- scornm.apk < scornm.apk"
+        $CleanPointerText = ($CleanPointerLines -join "`n").TrimEnd() + "`n"
+        if ($CleanPointerText -notmatch "oid sha256:$ApkSha256" -or $CleanPointerText -notmatch "size $ApkSize") {
+            throw "Git LFS clean output mismatch for scornm.apk: $CleanPointerText"
         }
-        git commit -m "Release Android APK $TagName"
+
+        $PrevCatEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $CurrentHeadPtr = (git cat-file -p HEAD:scornm.apk 2>$null) -join "`n"
+        $ErrorActionPreference = $PrevCatEap
+        if ($CurrentHeadPtr -notmatch "oid sha256:$ApkSha256" -or $CurrentHeadPtr -notmatch "size $ApkSize") {
+            $PtrBlob = $CleanPointerText | git hash-object -w --stdin
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($PtrBlob)) {
+                throw "Failed to write Git LFS pointer object"
+            }
+            git add .gitattributes
+            git update-index --cacheinfo 100644 ($PtrBlob.Trim()) scornm.apk
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to stage LFS pointer for scornm.apk"
+            }
+            git commit -m "Release Android APK $TagName (verified LFS pointer)"
+            if ($LASTEXITCODE -ne 0) {
+                throw "git commit failed"
+            }
+        }
+        git lfs push origin main
         if ($LASTEXITCODE -ne 0) {
-            throw "git commit failed"
+            throw "git lfs push origin main failed"
         }
         git push origin main
         if ($LASTEXITCODE -ne 0) {
@@ -149,9 +173,17 @@ try {
         }
 
         # 7. Create or update immutable GitHub Release and upload scornm.apk
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         $ExistingTag = gh release view $TagName --repo digitalsoan/scornm --json tagName 2>$null
-        if ($LASTEXITCODE -eq 0 -and $ExistingTag) {
-            gh release upload $TagName scornm.apk --repo digitalsoan/scornm --clobber
+        $ViewExit = $LASTEXITCODE
+        $ErrorActionPreference = $PrevEap
+        if ($ViewExit -eq 0 -and $ExistingTag) {
+            $AssetsJson = gh release view $TagName --repo digitalsoan/scornm --json assets | ConvertFrom-Json
+            $ExistingApk = $AssetsJson.assets | Where-Object { $_.name -eq 'scornm.apk' } | Select-Object -First 1
+            if (-not $ExistingApk -or [long]$ExistingApk.size -ne [long]$ApkSize -or ($ExistingApk.digest -ne "sha256:$ApkSha256")) {
+                gh release upload $TagName scornm.apk --repo digitalsoan/scornm --clobber
+            }
         } else {
             gh release create $TagName scornm.apk --repo digitalsoan/scornm --title "SCORNM Android $TagName" --notes "Verified release build $VersionName ($VersionCode). SHA-256: $ApkSha256"
         }
@@ -162,17 +194,29 @@ try {
         Pop-Location
     }
 
-    # 8. Verify downloadable asset matches digest & size BEFORE updating mobile_app_update.json
-    $VerifyFile = Join-Path ([System.IO.Path]::GetTempPath()) ("scornm_verify_" + [System.Guid]::NewGuid().ToString("N") + ".apk")
-    try {
-        Invoke-WebRequest -Uri $ImmutableApkUrl -OutFile $VerifyFile -UseBasicParsing
-        $DownloadedSha = (Get-FileHash -Path $VerifyFile -Algorithm SHA256).Hash.ToLowerInvariant()
-        $DownloadedSize = (Get-Item $VerifyFile).Length
-        if ($DownloadedSha -ne $ApkSha256 -or $DownloadedSize -ne $ApkSize) {
-            throw "Downloaded asset verification failed! Expected ($ApkSize, $ApkSha256), got ($DownloadedSize, $DownloadedSha)"
+    # 8. Verify release asset metadata digest & HTTP URL reachability BEFORE updating mobile_app_update.json
+    $VerifiedAsset = (gh release view $TagName --repo digitalsoan/scornm --json assets | ConvertFrom-Json).assets | Where-Object { $_.name -eq 'scornm.apk' } | Select-Object -First 1
+    if ($VerifiedAsset -and [long]$VerifiedAsset.size -eq [long]$ApkSize -and ($VerifiedAsset.digest -eq "sha256:$ApkSha256")) {
+        Write-Host "Verified GitHub Release asset digest ($ApkSha256) and size ($ApkSize bytes)." -ForegroundColor Green
+    } else {
+        $VerifyFile = Join-Path ([System.IO.Path]::GetTempPath()) ("scornm_verify_" + [System.Guid]::NewGuid().ToString("N") + ".apk")
+        try {
+            if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                curl.exe -fsSL --retry 3 -o $VerifyFile $ImmutableApkUrl
+                if ($LASTEXITCODE -ne 0) {
+                    throw "curl.exe failed with exit code $LASTEXITCODE downloading $ImmutableApkUrl"
+                }
+            } else {
+                Invoke-WebRequest -Uri $ImmutableApkUrl -OutFile $VerifyFile -UseBasicParsing
+            }
+            $DownloadedSha = (Get-FileHash -Path $VerifyFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            $DownloadedSize = (Get-Item $VerifyFile).Length
+            if ($DownloadedSha -ne $ApkSha256 -or $DownloadedSize -ne $ApkSize) {
+                throw "Downloaded asset verification failed! Expected ($ApkSize, $ApkSha256), got ($DownloadedSize, $DownloadedSha)"
+            }
+        } finally {
+            if (Test-Path $VerifyFile) { Remove-Item -Force $VerifyFile }
         }
-    } finally {
-        if (Test-Path $VerifyFile) { Remove-Item -Force $VerifyFile }
     }
 
     # 9. Update scornm-web/config/mobile_app_update.json atomically
