@@ -1,0 +1,15 @@
+# Secrets and credentials - never commit to this public repository
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+key.properties
+*service-account*.json
+google-services*.json
+*.bak
+*.backup
+.DS_Store
+Thumbs.db
